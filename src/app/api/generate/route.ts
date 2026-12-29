@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { validateAndFixContrast } from "./colorUtils";
+import { MODEL_CHAIN, generateWithFallback } from "./modelChain";
 
 // Fixed shape preset mapping as per requirements
 const SHAPE_PRESETS = {
@@ -108,15 +109,6 @@ export async function POST(req: Request) {
 
     // Initialize Gemini SDK
     const genAI = new GoogleGenerativeAI(apiKey);
-    // Orden por capacidad diaria disponible, no por tamaño del modelo:
-    // flash-lite tiene 500 requests/día contra los 20 de 3.5-flash, y responde
-    // en ~1s. La calidad con este prompt ya está probada: 3.5-flash agotó su
-    // cuota el 29/07 y todo lo generado después salió de flash-lite.
-    // Nota: "gemini-3-flash" devuelve 404 — el ID no es el correcto. El modelo
-    // existe en el proyecto (20/día sin usar), así que queda pendiente
-    // averiguar su identificador real. Va último para no costar latencia.
-    const modelNames = ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-2.5-flash", "gemini-3-flash"];
-
     // Create custom strict prompt
     const prompt = `
 Eres un Ingeniero de Sistemas de Diseño y Diseñador de UI/UX Experto. Tu trabajo es generar un sistema de diseño inicial completo y consistente representado exclusivamente como un documento JSON en formato estándar de W3C Design Tokens Community Group (DTCG), donde cada token tiene una estructura con llaves "$value" y "$type".
@@ -194,45 +186,32 @@ Estructura de salida JSON requerida (sigue exactamente esta estructura y nombres
 Responde única y exclusivamente con el JSON válido. No agregues texto explicativo, prefacios, ni bloques markdown de código.
 `;
 
-    let responseText = "";
-    let lastError: unknown = null;
-    let modelUsed: string | null = null;
-    // Modelos que devolvieron 429: la capa gratuita permite 20 requests por
-    // día y por modelo. Se informan al cliente para que el aviso sea visible
-    // en vez de degradar en silencio.
-    const rateLimited: string[] = [];
-
-    for (const modelName of modelNames) {
-      try {
-        console.log(`Intentando generar contenido con el modelo de Gemini: ${modelName}`);
+    // rateLimited se informa al cliente para que el aviso sea visible en vez
+    // de degradar en silencio.
+    const { text: responseText, modelUsed, rateLimited, errors } = await generateWithFallback(
+      MODEL_CHAIN,
+      async (modelName) => {
         const model = genAI.getGenerativeModel({
           model: modelName,
-          generationConfig: {
-            responseMimeType: "application/json",
-          },
+          generationConfig: { responseMimeType: "application/json" },
         });
-        const result = await model.generateContent(prompt);
-        responseText = result.response.text();
-        if (responseText) {
-          console.log(`Modelo exitoso: ${modelName}`);
-          modelUsed = modelName;
-          break;
-        }
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const isQuota = msg.includes("429") || msg.includes("Too Many Requests") || msg.includes("quota");
-        if (isQuota) {
-          rateLimited.push(modelName);
-          console.warn(`CUOTA AGOTADA en ${modelName} — pasando al siguiente modelo.`);
-        } else {
-          console.warn(`El modelo ${modelName} falló:`, msg);
-        }
-        lastError = err;
+        return (await model.generateContent(prompt)).response.text();
       }
-    }
+    );
+    for (const { model, message } of errors) console.warn(`El modelo ${model} falló:`, message);
 
     if (!responseText) {
-      throw lastError || new Error("Todos los modelos de la API de Gemini fallaron.");
+      const allLimited = rateLimited.length === MODEL_CHAIN.length;
+      return NextResponse.json(
+        {
+          success: false,
+          rateLimited,
+          error: allLimited
+            ? "Se alcanzó el límite diario de generaciones. Probá de nuevo mañana."
+            : "El servicio de IA no está disponible en este momento. Probá de nuevo en unos minutos.",
+        },
+        { status: allLimited ? 429 : 503 }
+      );
     }
 
     let tokens;

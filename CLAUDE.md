@@ -81,13 +81,14 @@ Two files enforce this split:
    (`$value`/`$type` keys) with fixed rules: derived color roles, fixed semantic colors (success/warning/error
    are hardcoded hex, never generated), and a fixed radius mapping per `shapePreset` (also duplicated as
    `SHAPE_PRESETS` in the mock generator — keep both in sync if the preset mapping ever changes).
-4. It tries Gemini model names in order — `gemini-3.1-flash-lite`, `gemini-3.5-flash`, `gemini-2.5-flash`,
-   `gemini-3-flash` — falling back to the next on failure. **The order is by daily quota, not model size:**
-   the free tier allows 20 requests/day per model except flash-lite, which allows 500. Putting flash-lite first
-   cut latency from ~18s to ~2.3s. Note `gemini-3-flash` returns 404 (wrong identifier — finding the real one is
-   backlog); it sits last so it costs no latency. Models that return 429 are collected in `rateLimited` and
-   reported to the client instead of degrading silently.
-   If all models fail or the JSON fails to parse, it falls back to `generateMockTokens` **and sets
+4. It tries the models in `MODEL_CHAIN` ([modelChain.ts](src/app/api/generate/modelChain.ts)) in order, falling
+   back to the next on failure and retrying once those that failed for a transient reason (5xx). **The order is by
+   daily quota, not model size:** putting flash-lite first cut latency from ~18s to ~2.3s. Check the IDs against
+   Google's deprecations page from time to time: `gemini-3.1-flash-lite` shuts down on 2027-05-07. Models that
+   return 429 are collected in `rateLimited` and reported to the client instead of degrading silently.
+   If all models fail, it returns a 503 (or 429 if every model is out of quota) with a readable message; each
+   underlying error is logged.
+   If the JSON fails to parse, it falls back to `generateMockTokens` **and sets
    `isMock: true`** — an earlier version hardcoded `isMock: false` on the parse-failure path, so mock output was
    presented as real AI output. Keep that honest.
 5. Every path (real or mock) is passed through `validateAndFixContrast` in
